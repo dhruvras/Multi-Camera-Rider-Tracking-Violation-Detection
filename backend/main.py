@@ -1,10 +1,12 @@
 import os
+import re
 import sys
 import shutil
 import subprocess
 import uuid
 import threading
-from typing import List, Dict, Any
+from contextlib import asynccontextmanager
+from typing import List, Dict, Any, Optional, Tuple, Set
 
 from fastapi import FastAPI, Path, UploadFile, File, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
@@ -24,12 +26,26 @@ from database import (  # noqa: E402
     get_violation_stats,
 )
 
-app = FastAPI(title="Traffic System API")
 
-# Allow the frontend (and any local origin) to call the API.
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize the database and create the sightings table on startup."""
+    init_db()
+    yield
+
+
+app = FastAPI(title="Traffic System API", lifespan=lifespan)
+
+# Allow the frontend (Vite dev on 5173, plus any local origin) to call the API.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Restrict to your frontend origin in production.
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -55,11 +71,49 @@ app.mount("/static/evidence", StaticFiles(directory=EVIDENCE_DIR), name="evidenc
 tracking_tasks: Dict[str, Dict[str, Any]] = {}
 tracking_lock = threading.Lock()
 
+RIDER_FILE_RE = re.compile(r"(RIDER_\d+)")
 
-@app.on_event("startup")
-def on_startup():
-    """Initialize the database and create the sightings table on startup."""
-    init_db()
+
+def _get_evidence_index() -> Tuple[Set[str], Dict[str, str]]:
+    """Index existing evidence crop files and the latest crop per rider_id."""
+    existing_files: Set[str] = set()
+    rider_latest: Dict[str, str] = {}
+    if not os.path.isdir(EVIDENCE_DIR):
+        return existing_files, rider_latest
+
+    with os.scandir(EVIDENCE_DIR) as entries:
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if not name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                continue
+            existing_files.add(name)
+            match = RIDER_FILE_RE.search(name)
+            if match:
+                rid = match.group(1)
+                prev = rider_latest.get(rid)
+                if prev is None or name > prev:
+                    rider_latest[rid] = name
+
+    return existing_files, rider_latest
+
+
+def _resolve_evidence_path(
+    raw_path: Optional[str],
+    rider_id: str,
+    existing_files: Set[str],
+    rider_latest: Dict[str, str],
+) -> Optional[str]:
+    """Return a valid outputs/evidence/... path if available on disk."""
+    if raw_path:
+        base = os.path.basename(raw_path.replace("\\", "/"))
+        if base in existing_files:
+            return f"outputs/evidence/{base}"
+    fallback = rider_latest.get(rider_id)
+    if fallback:
+        return f"outputs/evidence/{fallback}"
+    return None
 
 
 def run_tracking_pipeline(task_id: str):
@@ -201,20 +255,25 @@ def get_rider_timeline(
     Returns a list of sightings, each containing the camera_id, timestamp,
     and local image_path of the evidence crop, ordered by timestamp descending.
     """
+    existing_files, _ = _get_evidence_index()
     rows = fetch_sightings_by_rider(rider_id)
-    sightings: List[Dict[str, Any]] = [
-        {
-            "id": row["id"],
-            "rider_id": row["rider_id"],
-            "camera_id": row["camera_id"],
-            "timestamp": row["timestamp"],
-            "has_helmet": row["has_helmet"],
-            "rider_count": row["rider_count"],
-            "is_triple_riding": row["is_triple_riding"],
-            "image_path": row["image_path"],
-        }
-        for row in rows
-    ]
+    sightings: List[Dict[str, Any]] = []
+    for row in rows:
+        raw_path = row["image_path"]
+        base = os.path.basename(raw_path.replace("\\", "/")) if raw_path else ""
+        sightings.append(
+            {
+                "id": row["id"],
+                "rider_id": row["rider_id"],
+                "camera_id": row["camera_id"],
+                "timestamp": row["timestamp"],
+                "has_helmet": row["has_helmet"],
+                "rider_count": row["rider_count"],
+                "is_triple_riding": row["is_triple_riding"],
+                "image_path": raw_path,
+                "image_available": bool(base and base in existing_files),
+            }
+        )
 
     return {
         "rider_id": rider_id,
@@ -225,11 +284,12 @@ def get_rider_timeline(
 
 @app.get("/api/riders", response_model=Dict[str, Any])
 def list_all_riders() -> Dict[str, Any]:
-    """Return every unique detected rider with their first evidence thumbnail.
+    """Return every unique detected rider with a valid evidence thumbnail.
 
     Used by the frontend dashboard table so users can browse detected riders
     without knowing their IDs in advance.
     """
+    existing_files, rider_latest = _get_evidence_index()
     rows = get_all_riders()
     riders: List[Dict[str, Any]] = [
         {
@@ -245,7 +305,9 @@ def list_all_riders() -> Dict[str, Any]:
             "max_rider_count": row["max_rider_count"],
             "first_timestamp": row["first_timestamp"],
             "last_timestamp": row["last_timestamp"],
-            "image_path": row["image_path"],
+            "image_path": _resolve_evidence_path(
+                row["image_path"], row["rider_id"], existing_files, rider_latest
+            ),
         }
         for row in rows
     ]
@@ -262,20 +324,25 @@ def list_all_sightings() -> Dict[str, Any]:
 
     Useful for inspecting all historical detection data at once.
     """
+    existing_files, _ = _get_evidence_index()
     rows = fetch_all_sightings()
-    sightings: List[Dict[str, Any]] = [
-        {
-            "id": row["id"],
-            "rider_id": row["rider_id"],
-            "camera_id": row["camera_id"],
-            "timestamp": row["timestamp"],
-            "has_helmet": row["has_helmet"],
-            "rider_count": row["rider_count"],
-            "is_triple_riding": row["is_triple_riding"],
-            "image_path": row["image_path"],
-        }
-        for row in rows
-    ]
+    sightings: List[Dict[str, Any]] = []
+    for row in rows:
+        raw_path = row["image_path"]
+        base = os.path.basename(raw_path.replace("\\", "/")) if raw_path else ""
+        sightings.append(
+            {
+                "id": row["id"],
+                "rider_id": row["rider_id"],
+                "camera_id": row["camera_id"],
+                "timestamp": row["timestamp"],
+                "has_helmet": row["has_helmet"],
+                "rider_count": row["rider_count"],
+                "is_triple_riding": row["is_triple_riding"],
+                "image_path": raw_path,
+                "image_available": bool(base and base in existing_files),
+            }
+        )
 
     return {
         "count": len(sightings),

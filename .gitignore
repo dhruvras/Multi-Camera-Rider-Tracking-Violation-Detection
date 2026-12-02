@@ -151,9 +151,15 @@ dmypy.json
 # Project-specific runtime artifacts
 traffic_system.db
 traffic_system.db-journal
+traffic_system.db.bak
 outputs/evidence/*.jpg
+outputs/demo/*.mp4
 data/clips/*.mp4
 models/*.pt
+
+# Frontend dependencies and build artifacts
+frontend/node_modules/
+frontend/dist/
 
 # OS-generated files
 Thumbs.db
